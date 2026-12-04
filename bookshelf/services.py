@@ -199,14 +199,33 @@ def generate_cover(book_file: BookFile) -> str | None:
 
     ext = "png" if content_type.endswith("png") else "jpg"
     name = f"books/{book_file.book_id}/cover.{ext}"
-    saved = book_file.file.storage.save(name, ContentFile(data))
+    storage = book_file.file.storage
+
+    # Re-generating has to overwrite rather than pile up. Django's storage
+    # appends a random suffix when a name is taken, so without this a second
+    # run (a re-upload, or the backfill command) would leave the old image
+    # orphaned in the bucket and store the new one under a different key.
+    previous = (
+        Book.objects.filter(pk=book_file.book_id)
+        .values_list("cover_path", flat=True)
+        .first()
+    )
+    for stale in {name, previous}:
+        if not stale:
+            continue
+        try:
+            storage.delete(stale)
+        except Exception:  # pragma: no cover - already gone, or not deletable
+            logger.debug("could not remove the previous cover %s", stale)
+
+    saved = storage.save(name, ContentFile(data))
     # Persist the storage key, not the URL: on S3/MinIO ``storage.url()``
     # returns a presigned link that expires, so saving it would leave every
     # cover broken an hour later. The serializer signs ``cover_path`` per
     # request instead.
     Book.objects.filter(pk=book_file.book_id).update(cover_path=saved)
     try:
-        return book_file.file.storage.url(saved)
+        return storage.url(saved)
     except Exception:
         return saved
 
@@ -259,13 +278,67 @@ def _epub_cover(book_file: BookFile) -> tuple[bytes | None, str]:
         # 3. An image whose file name says what it is.
         images = list(book.get_items_of_type(ebooklib.ITEM_IMAGE))
         for item in images:
-            if "cover" in item.get_name().lower():
-                return item.get_content(), _image_type(item.get_name())
+            name = item.get_name().lower()
+            # "cvi" is Random House's own suffix for the cover image, and
+            # turns up across a lot of commercially produced EPUBs.
+            if "cover" in name or "_cvi" in name:
+                content = item.get_content()
+                if content:
+                    return content, _image_type(item.get_name())
 
-        # 4. Last resort: the first image in the book.
-        if images:
-            return images[0].get_content(), _image_type(images[0].get_name())
+        # 4. Last resort: the best-looking image in the book.
+        #
+        # NOT the first one. In a typical commercial EPUB the first image is
+        # the publisher's colophon -- Foundation's is a 90x26 logo -- while
+        # the cover sits last. Judge them instead: a cover is big and taller
+        # than it is wide.
+        best = _best_cover_candidate(images)
+        if best is not None:
+            return best.get_content(), _image_type(best.get_name())
     return None, ""
+
+
+# Smaller than this and it is a logo or an ornament, not cover art.
+_MIN_COVER_BYTES = 8 * 1024
+_MIN_COVER_WIDTH = 200
+
+
+def _best_cover_candidate(images: list):
+    """Pick the image most likely to be the cover, or None.
+
+    Scored on what distinguishes cover art from the furniture around it:
+    enough pixels to be a cover at all, and portrait rather than letterbox.
+    """
+    import io
+
+    try:
+        from PIL import Image
+    except Exception:  # pragma: no cover - Pillow is a hard dependency
+        Image = None
+
+    best = None
+    best_score = 0.0
+    for item in images:
+        data = item.get_content() or b""
+        if len(data) < _MIN_COVER_BYTES:
+            continue
+        width = height = 0
+        if Image is not None:
+            try:
+                with Image.open(io.BytesIO(data)) as im:
+                    width, height = im.size
+            except Exception:
+                width = height = 0
+        if width and (width < _MIN_COVER_WIDTH or height < width):
+            # Too small, or wider than it is tall: a banner or a device, not
+            # a book cover.
+            continue
+        # Among what is left, the biggest file is the cover essentially
+        # always -- it is the one image meant to be looked at full-page.
+        score = float(len(data))
+        if score > best_score:
+            best, best_score = item, score
+    return best
 
 
 def _image_type(name: str) -> str:

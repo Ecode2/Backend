@@ -63,8 +63,7 @@ NEXT_PUBLIC_API_BASE=https://bookverse.api.ecode2.com
 NEXT_PUBLIC_WS_BASE=wss://bookverse.api.ecode2.com
 ```
 
-The frontend keeps the **access token in memory** and sends `credentials:
-"include"` so the httpOnly **refresh cookie** (`Domain=.ecode2.com`,
+The frontend keeps the **access token in memory** and sends `credentials: "include"` so the httpOnly **refresh cookie** (`Domain=.ecode2.com`,
 `SameSite=Lax`) is shared between `bookverse.ecode2.com` and the API subdomain.
 For this to work end-to-end:
 

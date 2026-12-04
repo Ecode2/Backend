@@ -1089,6 +1089,45 @@ class EpubCoverTests(TestCase):
         epub.write_epub(buffer, book)
         return buffer.getvalue()
 
+    def _epub_bytes_with_images(self, sizes):
+        """An EPUB that declares no cover, carrying images of these sizes."""
+        import io
+
+        from ebooklib import epub
+        from PIL import Image
+
+        book = epub.EpubBook()
+        book.set_identifier("test-epub-images")
+        book.set_title("Epubbed")
+        book.set_language("en")
+
+        for index, (name, width, height) in enumerate(sizes):
+            buf = io.BytesIO()
+            # Noise, so the encoder cannot squeeze it down to a few bytes and
+            # make a genuine cover look like an ornament.
+            Image.frombytes(
+                "RGB", (width, height),
+                bytes(bytearray(
+                    (x * 7 + y * 13) % 256
+                    for y in range(height) for x in range(width) for _ in range(3)
+                )),
+            ).save(buf, format="PNG")
+            book.add_item(epub.EpubItem(
+                uid=f"img{index}", file_name=name,
+                media_type="image/png", content=buf.getvalue(),
+            ))
+
+        chapter = epub.EpubHtml(title="One", file_name="c1.xhtml", lang="en")
+        chapter.content = "<html><body><p>Hello there.</p></body></html>"
+        book.add_item(chapter)
+        book.spine = ["nav", chapter]
+        book.add_item(epub.EpubNcx())
+        book.add_item(epub.EpubNav())
+
+        buffer = io.BytesIO()
+        epub.write_epub(buffer, book)
+        return buffer.getvalue()
+
     def _upload(self, data):
         from django.core.files.uploadedfile import SimpleUploadedFile
         from rest_framework.test import APIClient
@@ -1111,12 +1150,99 @@ class EpubCoverTests(TestCase):
         self.assertTrue(self.book.cover_path,
                         "an EPUB that declares a cover should get one")
 
-    def test_falls_back_to_the_first_image(self):
-        # Plenty of EPUBs declare nothing; the first image is the cover often
-        # enough to beat a blank tile.
-        self._upload(self._epub_bytes(declare_cover=False))
+    def test_an_undeclared_cover_is_picked_out_of_the_images(self):
+        """The cover is the big portrait image, not whichever comes first.
+
+        Commercial EPUBs declare nothing and open with the publisher's
+        colophon -- Foundation's first image is a 90x26 logo and its cover is
+        the fourth and last -- so "take the first image" reliably picked the
+        logo.
+        """
+        self._upload(self._epub_bytes_with_images([
+            ("images/logo.png", 90, 26),
+            ("images/plate.png", 324, 172),
+            ("images/art.png", 531, 800),
+        ]))
         self.book.refresh_from_db()
         self.assertTrue(self.book.cover_path)
+
+        from django.core.files.storage import default_storage
+        from PIL import Image
+
+        with default_storage.open(self.book.cover_path) as fh:
+            with Image.open(fh) as im:
+                self.assertEqual((im.width, im.height), (531, 800))
+
+    def test_a_book_of_nothing_but_furniture_gets_no_cover(self):
+        # Better a blank tile than a stretched 90x26 logo on the shelf.
+        self._upload(self._epub_bytes_with_images([
+            ("images/logo.png", 90, 26),
+            ("images/rule.png", 600, 12),
+        ]))
+        self.book.refresh_from_db()
+        self.assertFalse(self.book.cover_path)
+
+    def test_regenerating_replaces_the_cover_in_place(self):
+        """Storage renames a clashing key, so a re-run must clear the old one.
+
+        Otherwise every backfill leaves the previous image orphaned in the
+        bucket and stores the new one as cover_AbC123.jpg.
+        """
+        from bookshelf.models import BookFile
+        from bookshelf.services import generate_cover
+
+        self._upload(self._epub_bytes(declare_cover=True))
+        self.book.refresh_from_db()
+        first = self.book.cover_path
+
+        generate_cover(BookFile.objects.get(book=self.book))
+        self.book.refresh_from_db()
+        self.assertEqual(self.book.cover_path, first)
+
+
+class BackfillCoversTests(TestCase):
+    """Covers are made at upload time only, so fixing the extractor leaves
+    every book already in the library with its blank tile. The command is how
+    they catch up."""
+
+    def setUp(self):
+        from bookshelf.models import Book
+
+        self.user = User.objects.create_user("backfiller", password="pw12345!")
+        self.book = Book.objects.create(title="Old Upload", user=self.user)
+
+    def test_it_fills_in_a_missing_cover(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.core.management import call_command
+        from rest_framework.test import APIClient
+
+        from bookshelf.models import Book
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        data = EpubCoverTests._epub_bytes(EpubCoverTests(), declare_cover=True)
+        res = client.post(
+            "/files/",
+            {"book": self.book.id,
+             "file": SimpleUploadedFile("book.epub", data),
+             "order": 0},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+
+        # Put it back the way an EPUB uploaded before the fix looks.
+        Book.objects.filter(pk=self.book.pk).update(cover_path="")
+
+        call_command("backfill_covers", verbosity=0)
+        self.book.refresh_from_db()
+        self.assertTrue(self.book.cover_path)
+
+    def test_a_book_with_no_files_is_skipped_not_crashed_on(self):
+        from django.core.management import call_command
+
+        call_command("backfill_covers", verbosity=0)
+        self.book.refresh_from_db()
+        self.assertEqual(self.book.cover_path, "")
 
 
 class BookmarkDeletionTests(TestCase):
