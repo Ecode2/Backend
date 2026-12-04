@@ -8,7 +8,7 @@ resume, bookmarks and progress across PDF / EPUB / DOCX / TXT.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from typing import Optional
 
 
@@ -30,9 +30,17 @@ class Segment:
     chapter_index: int              # which TOC entry this belongs to
     page: Optional[int]             # PDF page number, else None
     char_count: int
+    # Who is speaking and in what mood, from ``bookshelf.narration``. Filled in
+    # after parsing and left as None for ordinary narration, which is the large
+    # majority of a book -- storing a default label for every paragraph would
+    # add hundreds of kilobytes per novel for no information.
+    narration: Optional[dict] = None
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        if data.get("narration") is None:
+            data.pop("narration")
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Segment":
@@ -44,6 +52,7 @@ class Segment:
             chapter_index=data.get("chapter_index", 0),
             page=data.get("page"),
             char_count=data.get("char_count", len(data.get("text", ""))),
+            narration=data.get("narration"),
         )
 
 

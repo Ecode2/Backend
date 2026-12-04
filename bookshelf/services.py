@@ -76,6 +76,7 @@ def get_or_build_structure(book_file: BookFile, force: bool = False) -> Document
         return structure
 
     segments, toc = _parse_file(book_file)
+    characters = annotate_narration(segments)
     seg_dicts = [s.to_dict() for s in segments]
     toc_dicts = [t.to_dict() for t in toc]
 
@@ -86,11 +87,41 @@ def get_or_build_structure(book_file: BookFile, force: bool = False) -> Document
             "toc": toc_dicts,
             "parser_version": PARSER_VERSION,
             "checksum": book_file.checksum or "",
+            "characters": characters,
         },
     )
 
     _update_book_denormals(book_file.book, segments)
     return structure
+
+
+def annotate_narration(segments: list[Segment]) -> dict[str, str]:
+    """Label each segment with who is speaking and in what mood.
+
+    Runs once per parse and writes into the segments in place. Failure is not
+    fatal: without labels the reader simply narrates in one voice, exactly as
+    it did before automatic casting existed.
+
+    Returns the book's character -> gender map, for debugging and for the UI.
+    """
+    if not segments:
+        return {}
+    try:
+        from .narration import classify_segments
+
+        labels, index = classify_segments(
+            [s.text for s in segments],
+            [s.kind for s in segments],
+            [s.chapter_index for s in segments],
+        )
+        for segment, label in zip(segments, labels):
+            # Plain narration is the default; storing it would bloat the row.
+            if label.is_dialogue or label.tone != "neutral":
+                segment.narration = label.to_dict()
+        return index.to_dict()
+    except Exception:  # pragma: no cover - never break a parse over this
+        logger.exception("narration labelling failed; narrating in one voice")
+        return {}
 
 
 def _parse_file(book_file: BookFile) -> tuple[list[Segment], list[TocEntry]]:
@@ -153,6 +184,8 @@ def generate_cover(book_file: BookFile) -> str | None:
     try:
         if book_file.fmt == "pdf":
             data, content_type = _pdf_cover(book_file)
+        elif book_file.fmt == "epub":
+            data, content_type = _epub_cover(book_file)
         elif book_file.is_audio:
             data, content_type = _audio_cover(book_file)
         else:
@@ -189,6 +222,54 @@ def _pdf_cover(book_file: BookFile) -> tuple[bytes, str]:
             return pix.tobytes("png"), "image/png"
         finally:
             doc.close()
+
+
+def _epub_cover(book_file: BookFile) -> tuple[bytes | None, str]:
+    """Pull the cover image out of an EPUB.
+
+    EPUBs declare their cover three different ways depending on the version
+    and the tool that produced them, so try all of them before falling back to
+    the first image in the book (which is the cover often enough to be worth
+    it, and better than the blank tile every EPUB used to get).
+    """
+    import ebooklib
+    from ebooklib import epub
+
+    with local_copy(book_file.file, suffix=".epub") as path:
+        book = epub.read_epub(path)
+
+        # 1. EPUB 3: an item carrying the "cover-image" property.
+        for item in book.get_items_of_type(ebooklib.ITEM_COVER):
+            content = item.get_content()
+            if content:
+                return content, _image_type(item.get_name())
+
+        # 2. EPUB 2: <meta name="cover" content="<item id>"/> in the OPF.
+        cover_ids = [value for _, value in book.get_metadata("OPF", "cover") or []
+                     if isinstance(value, str)]
+        for meta in book.get_metadata("OPF", "cover") or []:
+            attrs = meta[1] if len(meta) > 1 and isinstance(meta[1], dict) else {}
+            if attrs.get("content"):
+                cover_ids.append(attrs["content"])
+        for cover_id in cover_ids:
+            item = book.get_item_with_id(cover_id)
+            if item is not None and item.get_content():
+                return item.get_content(), _image_type(item.get_name())
+
+        # 3. An image whose file name says what it is.
+        images = list(book.get_items_of_type(ebooklib.ITEM_IMAGE))
+        for item in images:
+            if "cover" in item.get_name().lower():
+                return item.get_content(), _image_type(item.get_name())
+
+        # 4. Last resort: the first image in the book.
+        if images:
+            return images[0].get_content(), _image_type(images[0].get_name())
+    return None, ""
+
+
+def _image_type(name: str) -> str:
+    return "image/png" if name.lower().endswith(".png") else "image/jpeg"
 
 
 def _audio_cover(book_file: BookFile) -> tuple[bytes | None, str]:

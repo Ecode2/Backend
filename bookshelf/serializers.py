@@ -12,6 +12,20 @@ from .models import (
 )
 
 
+def _absolute(url, context):
+    """Make a storage URL usable from the frontend's origin.
+
+    Object storage (R2/S3) hands back absolute, signed URLs. A filesystem
+    backend -- what a self-hosted or local install gets -- hands back a plain
+    "/media/..." path, which the browser then resolves against the *frontend*
+    origin and 404s. Anchor it to the API instead.
+    """
+    if not url or url.startswith(("http://", "https://")):
+        return url
+    request = (context or {}).get("request")
+    return request.build_absolute_uri(url) if request else url
+
+
 class BookFileSerializer(serializers.ModelSerializer):
     # Declaring the field explicitly replaces the one ModelSerializer would
     # build from the model, which also drops the model field's validators.
@@ -32,7 +46,7 @@ class BookFileSerializer(serializers.ModelSerializer):
     @extend_schema_field(OpenApiTypes.URI)
     def get_url(self, obj):
         try:
-            return obj.file.url
+            return _absolute(obj.file.url, self.context)
         except Exception:
             return None
 
@@ -65,10 +79,10 @@ class BookSerializer(serializers.ModelSerializer):
             try:
                 from django.core.files.storage import default_storage
 
-                return default_storage.url(obj.cover_path)
+                return _absolute(default_storage.url(obj.cover_path), self.context)
             except Exception:
                 pass
-        return obj.cover_url or None
+        return _absolute(obj.cover_url, self.context) or None
 
 
 class TocEntrySerializer(serializers.Serializer):
@@ -79,6 +93,16 @@ class TocEntrySerializer(serializers.Serializer):
     page = serializers.IntegerField(allow_null=True)
 
 
+class NarrationSerializer(serializers.Serializer):
+    """Who is speaking in a segment, and in what mood (see bookshelf.narration)."""
+
+    is_dialogue = serializers.BooleanField()
+    speaker = serializers.CharField(allow_blank=True)
+    gender = serializers.CharField()
+    tone = serializers.CharField()
+    confidence = serializers.FloatField()
+
+
 class SegmentSerializer(serializers.Serializer):
     index = serializers.IntegerField()
     kind = serializers.CharField()
@@ -87,6 +111,8 @@ class SegmentSerializer(serializers.Serializer):
     chapter_index = serializers.IntegerField()
     page = serializers.IntegerField(allow_null=True)
     char_count = serializers.IntegerField()
+    # Absent for ordinary narration, which is most of a book.
+    narration = NarrationSerializer(required=False)
 
 
 class TocResponseSerializer(serializers.Serializer):

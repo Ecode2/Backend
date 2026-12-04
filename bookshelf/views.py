@@ -267,7 +267,13 @@ class BookViewSet(viewsets.ModelViewSet):
         serializer.save(user=request.user, book=book)
         return response.Response(serializer.data, status=status.HTTP_201_CREATED)
 
-    @action(detail=True, methods=["delete"], url_path=r"bookmarks/(?P<bookmark_id>\d+)")
+    # Bookmark primary keys are UUIDs, so the old ``\d+`` pattern could never
+    # match one: every delete fell through to a 404 and the button did nothing.
+    @action(
+        detail=True,
+        methods=["delete"],
+        url_path=r"bookmarks/(?P<bookmark_id>[0-9a-fA-F-]{32,36})",
+    )
     def delete_bookmark(self, request, pk=None, bookmark_id=None):
         book = self.get_object()
         deleted, _ = Bookmark.objects.filter(

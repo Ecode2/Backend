@@ -165,6 +165,10 @@ class DocumentStructure(models.Model):
     )
     segments = models.JSONField(default=list)
     toc = models.JSONField(default=list)
+    # Character name -> "male"/"female", learned from this book's own text by
+    # ``bookshelf.narration``. Kept so the cast can be inspected and overridden
+    # without re-parsing the file.
+    characters = models.JSONField(default=dict, blank=True)
     parser_version = models.IntegerField(default=0)
     checksum = models.CharField(max_length=64, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -255,6 +259,10 @@ class ReaderSettings(models.Model):
     # was a Google voice, which the NVIDIA/Riva backend cannot synthesize, and
     # because the consumer prefers this value it overrode TTS_DEFAULT_VOICE.
     voice_name = models.CharField(max_length=64, blank=True, default="")
+    # Automatic reader: cast each line to a voice matching the speaker's gender
+    # and mood (see bookshelf/narration + bookshelf/tts/casting.py). When off,
+    # the whole book is read in ``voice_name``, as it always was.
+    auto_voice = models.BooleanField(default=False)
     language_code = models.CharField(max_length=16, default="en-US")
     speaking_rate = models.FloatField(default=1.0)  # baked TTS rate; keep 1.0
     pitch = models.FloatField(default=0.0)

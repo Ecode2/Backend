@@ -43,6 +43,12 @@ class ReaderConsumer(AsyncWebsocketConsumer):
         self.language = getattr(settings, "TTS_DEFAULT_LANGUAGE", "en-US")
         self.segments: list[dict] = []
         self.toc: list[dict] = []
+        # Automatic reader: cast each line to a voice that matches the
+        # speaker's gender and mood. Off by default; the caster is built once
+        # per session because it carries the book's character->voice cast.
+        self.auto_voice = False
+        self.caster = None
+        self.caster_built = False
 
         # Listening requires an account: narration costs real TTS spend, and
         # progress/bookmarks are per-user. Reading a public book without an
@@ -60,6 +66,7 @@ class ReaderConsumer(AsyncWebsocketConsumer):
         if settings_obj:
             self.voice = settings_obj["voice_name"] or self.voice
             self.language = settings_obj["language_code"] or self.language
+            self.auto_voice = settings_obj["auto_voice"]
 
         resume = await self._load_progress()
         self.position = resume["segment_index"]
@@ -93,6 +100,10 @@ class ReaderConsumer(AsyncWebsocketConsumer):
             "total_segments": len(self.segments),
             "toc": self.toc,
             "voice": self.voice,
+            "auto_voice": self.auto_voice,
+            # The client greys out the toggle when the book was parsed before
+            # narration labelling existed, or has no dialogue worth casting.
+            "auto_voice_available": await self._auto_voice_available(),
             "resume": resume,
         })
 
@@ -144,8 +155,23 @@ class ReaderConsumer(AsyncWebsocketConsumer):
 
     async def _action_set_voice(self, msg):
         self.voice = msg.get("voice") or self.voice
+        # The cast is derived from the narrator voice (same model and locale),
+        # so changing narrator invalidates it.
+        self.caster = None
+        self.caster_built = False
         # Re-synthesize upcoming segments with the new voice (past stays cached).
         await self._send_json({"type": "voice_changed", "voice": self.voice})
+        if self.play_task and not self.play_task.done():
+            await self._start_stream(self.position)
+
+    async def _action_set_auto_voice(self, msg):
+        self.auto_voice = bool(msg.get("enabled"))
+        await self._persist_auto_voice(self.auto_voice)
+        await self._send_json({
+            "type": "auto_voice_changed", "enabled": self.auto_voice,
+        })
+        # Take effect now rather than at the next chapter: the reader just
+        # asked for a different performance of what they are listening to.
         if self.play_task and not self.play_task.done():
             await self._start_stream(self.position)
 
@@ -192,9 +218,18 @@ class ReaderConsumer(AsyncWebsocketConsumer):
 
     async def _stream_from(self, start_index: int):
         try:
+            if self.auto_voice and not self.caster_built:
+                # Built once per session: it reads the provider catalogue
+                # (cached) and then holds this book's character -> voice cast,
+                # so every later segment costs a dict lookup. The flag also
+                # stops a provider outage being retried on every seek.
+                self.caster_built = True
+                self.caster = await self._build_caster()
+
             prev_duration = 0.0
             for offset, index in enumerate(range(start_index, len(self.segments))):
                 seg = self.segments[index]
+                voice = self._voice_for(seg)
                 meta = None
                 # One unsynthesizable paragraph must not end the book. Retry
                 # once (failures are often transient -- a dropped gRPC stream
@@ -202,7 +237,7 @@ class ReaderConsumer(AsyncWebsocketConsumer):
                 # this returned, so playback stopped dead at the bad segment.
                 for attempt in (1, 2):
                     try:
-                        meta = await self._synthesize(seg["text"])
+                        meta = await self._synthesize(seg["text"], voice)
                         break
                     except asyncio.CancelledError:
                         raise
@@ -225,6 +260,7 @@ class ReaderConsumer(AsyncWebsocketConsumer):
                     self.position = index
                     continue
 
+                narration = seg.get("narration")
                 await self._send_json({
                     "type": "segment_meta",
                     "segment_index": index,
@@ -233,6 +269,10 @@ class ReaderConsumer(AsyncWebsocketConsumer):
                     "text": seg["text"],
                     "kind": seg.get("kind", "paragraph"),
                     "duration_ms": meta["duration_ms"],
+                    # So the player can show who is speaking and in what mood.
+                    "voice": voice,
+                    "speaker": (narration or {}).get("speaker") or "",
+                    "tone": (narration or {}).get("tone") or "neutral",
                 })
                 await self.send(bytes_data=meta["audio"])
 
@@ -251,9 +291,41 @@ class ReaderConsumer(AsyncWebsocketConsumer):
             raise
 
     @database_sync_to_async
-    def _synthesize(self, text):
+    def _synthesize(self, text, voice=None):
         from .tts import synthesize_segment
-        return synthesize_segment(text, self.voice, self.language)
+        return synthesize_segment(text, voice or self.voice, self.language)
+
+    # -- automatic voice casting -----------------------------------------
+    def _voice_for(self, segment: dict) -> str:
+        """Which voice reads this paragraph."""
+        if not self.auto_voice or self.caster is None:
+            return self.voice
+        return self.caster.voice_for(segment.get("narration"))
+
+    @database_sync_to_async
+    def _build_caster(self):
+        from .tts.casting import VoiceCaster
+
+        try:
+            caster = VoiceCaster(self.voice, language=self.language)
+        except Exception:
+            logger.exception("could not build the voice cast; using one voice")
+            return None
+        if not caster.available:
+            logger.info("voice catalogue empty; auto-casting unavailable")
+            return None
+        return caster
+
+    @database_sync_to_async
+    def _auto_voice_available(self) -> bool:
+        """True when this book carries narration labels worth casting."""
+        return any(s.get("narration") for s in self.segments)
+
+    @database_sync_to_async
+    def _persist_auto_voice(self, enabled: bool) -> None:
+        ReaderSettings.objects.update_or_create(
+            user=self.user, defaults={"auto_voice": enabled}
+        )
 
     # -- chapter helpers -------------------------------------------------
     def _current_chapter(self) -> int:
@@ -282,7 +354,11 @@ class ReaderConsumer(AsyncWebsocketConsumer):
         s = ReaderSettings.objects.filter(user=self.user).first()
         if not s:
             return None
-        return {"voice_name": s.voice_name, "language_code": s.language_code}
+        return {
+            "voice_name": s.voice_name,
+            "language_code": s.language_code,
+            "auto_voice": s.auto_voice,
+        }
 
     @database_sync_to_async
     def _load_progress(self):

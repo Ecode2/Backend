@@ -1038,3 +1038,110 @@ class ReadingNotOverwrittenByStaleSocketTests(TransactionTestCase):
         )()
         self.assertEqual(row.segment_index, 3)
         self.assertEqual(row.locator, {"type": "epub", "cfi": "c"})
+
+
+class EpubCoverTests(TestCase):
+    """EPUBs used to get no cover at all: the shelf was a wall of blank tiles.
+
+    ``generate_cover`` only understood PDFs and audio, so every EPUB -- the
+    most common upload -- fell straight through to ``return None``.
+    """
+
+    def setUp(self):
+        from bookshelf.models import Book
+
+        self.user = User.objects.create_user("epubowner", password="pw12345!")
+        self.book = Book.objects.create(title="Epubbed", user=self.user)
+
+    def _epub_bytes(self, declare_cover=True):
+        import io
+
+        from ebooklib import epub
+
+        book = epub.EpubBook()
+        book.set_identifier("test-epub")
+        book.set_title("Epubbed")
+        book.set_language("en")
+
+        # A 1x1 PNG is a perfectly good stand-in for cover art.
+        png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753"
+            "de0000000c4944415408d763f8cfc0000003010100183f0b7d0000000049454e"
+            "44ae426082"
+        )
+        if declare_cover:
+            book.set_cover("cover.png", png)
+        else:
+            image = epub.EpubItem(
+                uid="img1", file_name="images/plate.png",
+                media_type="image/png", content=png,
+            )
+            book.add_item(image)
+
+        chapter = epub.EpubHtml(title="One", file_name="c1.xhtml", lang="en")
+        chapter.content = "<html><body><p>Hello there.</p></body></html>"
+        book.add_item(chapter)
+        book.spine = ["nav", chapter]
+        book.add_item(epub.EpubNcx())
+        book.add_item(epub.EpubNav())
+
+        buffer = io.BytesIO()
+        epub.write_epub(buffer, book)
+        return buffer.getvalue()
+
+    def _upload(self, data):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from rest_framework.test import APIClient
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        res = client.post(
+            "/files/",
+            {"book": self.book.id,
+             "file": SimpleUploadedFile("book.epub", data),
+             "order": 0},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        return client
+
+    def test_declared_cover_is_extracted(self):
+        self._upload(self._epub_bytes(declare_cover=True))
+        self.book.refresh_from_db()
+        self.assertTrue(self.book.cover_path,
+                        "an EPUB that declares a cover should get one")
+
+    def test_falls_back_to_the_first_image(self):
+        # Plenty of EPUBs declare nothing; the first image is the cover often
+        # enough to beat a blank tile.
+        self._upload(self._epub_bytes(declare_cover=False))
+        self.book.refresh_from_db()
+        self.assertTrue(self.book.cover_path)
+
+
+class BookmarkDeletionTests(TestCase):
+    """Bookmark ids are UUIDs; the delete route used to require digits."""
+
+    def setUp(self):
+        from rest_framework.test import APIClient
+
+        from bookshelf.models import Book
+
+        self.user = User.objects.create_user("marker", password="pw12345!")
+        self.book = Book.objects.create(title="Marked", user=self.user)
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def test_a_bookmark_can_be_deleted(self):
+        from bookshelf.models import Bookmark
+
+        created = self.client.post(
+            f"/books/{self.book.id}/bookmarks/",
+            {"segment_index": 12, "label": "Here"}, format="json",
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        bookmark_id = created.data["id"]
+
+        res = self.client.delete(f"/books/{self.book.id}/bookmarks/{bookmark_id}/")
+        self.assertEqual(res.status_code, 204, res.status_code)
+        self.assertFalse(Bookmark.objects.filter(pk=bookmark_id).exists())

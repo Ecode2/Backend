@@ -15,6 +15,8 @@ Including another URLconf
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
 
+from django.conf import settings
+from django.conf.urls.static import static
 from django.contrib import admin
 from django.urls import path, include
 
@@ -36,3 +38,10 @@ urlpatterns = [
     path("", include("bookshelf.urls")),
 
 ]
+
+# Without object storage configured, uploads and covers live on disk. Django
+# does not serve them on its own, so a local install had working URLs that
+# 404ed. Production puts a real server (or R2) in front and never takes this
+# branch.
+if settings.DEBUG and not getattr(settings, "AWS_STORAGE_BUCKET_NAME", ""):
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

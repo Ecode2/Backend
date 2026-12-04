@@ -25,7 +25,30 @@ class DummyTTSService(TTSService):
         return SynthesisResult(audio=audio, duration_ms=frames * 120, encoding="MP3")
 
     def list_voices(self, language=None):
+        """A stand-in catalogue shaped like the real one.
+
+        Automatic casting reads the speaker and emotion out of the voice *id*
+        ("Magpie-Multilingual.EN-US.Mia.Angry"), so a dummy catalogue of flat
+        names like "dummy-voice-a" silently disabled the whole feature
+        offline -- it could only ever be exercised against the cloud. These
+        are the same ids the provider publishes, so the casting path is the
+        real one; only the audio is silent.
+        """
+        speakers = ("Mia", "Aria", "Sofia", "Jason", "Leo", "Ray")
+        emotions = ("", "Calm", "Angry", "Happy", "Sad", "Fearful")
         return [
-            {"name": "dummy-voice-a", "language_codes": ["en-US"], "ssml_gender": "FEMALE"},
-            {"name": "dummy-voice-b", "language_codes": ["en-US"], "ssml_gender": "MALE"},
+            {
+                "name": f"Magpie-Multilingual.EN-US.{speaker}"
+                        + (f".{emotion}" if emotion else ""),
+                "language_codes": ["en-US"],
+                "ssml_gender": "UNSPECIFIED",
+                # The picker groups by speaker and labels the variants by
+                # emotion; without these the list degenerates into one group
+                # per raw voice id.
+                "speaker": speaker,
+                "emotion": emotion or "Default",
+                "model": "Magpie-Multilingual",
+            }
+            for speaker in speakers
+            for emotion in emotions
         ]

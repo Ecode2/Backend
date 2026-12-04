@@ -8,7 +8,8 @@ from .segments import Segment, TocEntry, SEGMENT_KINDS, PARAGRAPH
 from .normalize import normalize_text
 
 # Bump when parsing logic changes meaningfully so cached structures re-parse.
-PARSER_VERSION = 1
+# v2 adds per-segment narration labels (speaker gender + tone).
+PARSER_VERSION = 2
 
 
 class SegmentBuilder:
